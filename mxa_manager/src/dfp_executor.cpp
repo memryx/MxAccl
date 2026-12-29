@@ -1062,6 +1062,13 @@ ModelThreadPair::~ModelThreadPair()
     delete ithread;
     delete othread;
 
+    // Both workers have joined. A failed drain can leave entries that will
+    // never be read. Retire only their pending references before destroying
+    // this queue. No output buffer was checked out for these entries.
+    ContextClient* abandoned = nullptr;
+    while(inflights->drain_pop(abandoned)) {
+        abandoned->discard_failed_output(driver_ctx_id, nullptr);
+    }
     delete inflights;
 }
 
@@ -1416,6 +1423,8 @@ void ModelThreadPair::output_loop()
                 if(UNLIKELY(memx_status_error(status))) {
                     // error, so break
                     spdlog::critical("ModelThreadPair {}-{} O: memx_stream_ofmap() failed with error {}", driver_ctx_id, model_id, (uint32_t) status);
+                    dest_client->discard_failed_output(driver_ctx_id, dst);
+                    dst = nullptr;
                     break;
                 }
 
@@ -1423,7 +1432,8 @@ void ModelThreadPair::output_loop()
 
                 // push the dst to the output queue
                 if(dest_client->ofmap_queues->at(driver_ctx_id)->push_timeout(dst, 500) == false) {
-                    dest_client->decrement_pending_frames();
+                    dest_client->discard_failed_output(driver_ctx_id, dst);
+                    dst = nullptr;
 
                     // timeout -- break this loop
                     spdlog::error("ModelThreadPair {}-{} O: output loop timed out on output queue push", driver_ctx_id, model_id);
@@ -1460,6 +1470,9 @@ void ModelThreadPair::output_loop()
                     // error, so break
                     spdlog::critical("ModelThreadPair {}-{} O: memx_stream_ofmap() failed with error {}", driver_ctx_id, model_id, (uint32_t) status);
                     dumplock.unlock();
+                    // We popped an inflight frame even though there was no
+                    // destination buffer. It must still retire on DMA error.
+                    dest_client->discard_failed_output(driver_ctx_id, nullptr);
                     break;
                 }
                 drain_count++;
@@ -1478,6 +1491,8 @@ void ModelThreadPair::output_loop()
                 if(UNLIKELY(memx_status_error(status))) {
                     // error, so break
                     spdlog::error("ModelThreadPair {}-{} O: memx_stream_ofmap() failed with error {}", driver_ctx_id, model_id, (uint32_t) status);
+                    dest_client->discard_failed_output(driver_ctx_id, dst);
+                    dst = nullptr;
                     break;
                 }
                 drain_count++;
@@ -1485,9 +1500,11 @@ void ModelThreadPair::output_loop()
                 // push the dst to the output queue
                 if(dest_client->ofmap_queues->at(driver_ctx_id)->push_timeout(dst, 500) == false) {
                     spdlog::warn("ModelThreadPair {}-{} O: drain oqueue push timed out -- dropping data", driver_ctx_id, model_id);
+                    dest_client->discard_failed_output(driver_ctx_id, dst);
+                    dst = nullptr;
+                } else {
+                    dest_client->decrement_pending_frames();
                 }
-
-                dest_client->decrement_pending_frames();
             }
         }
 

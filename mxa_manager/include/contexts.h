@@ -119,6 +119,8 @@ class ContextClient
     void ping_all_queues();
     void increment_pending_frames();
     void decrement_pending_frames();
+    // Retire one already-popped frame after failed output, not a successful inference.
+    void discard_failed_output(uint8_t driver_ctx_id, IomapItem* item);
 
     std::shared_mutex sm; // [s]hared [m]utex for thread-safe access this
     std::condition_variable_any cv_sm;
