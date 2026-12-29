@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include <iostream>
+#include <chrono>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,7 +91,6 @@ int num_models = 0;
 char fps_text[64] = "FPS = ";
 float fps_number = 0.0;
 std::chrono::milliseconds start_ms;
-std::chrono::milliseconds temp_start_ms;
 // accl object
 MX::Runtime::MxAccl* accl = NULL;
 MX::Runtime::MxAcclMT* accl_mt = NULL;
@@ -110,9 +110,8 @@ std::vector<int> recv_frame_count_vector;
 std::vector<MX::Types::MxModelInfo> model_info_vector;
 std::vector<std::vector<float*>> ifmap_vector;
 std::vector<std::vector<float*>> ofmap_vector;
-std::vector<std::chrono::milliseconds> temp_start_ms_vector;
+std::vector<std::chrono::steady_clock::time_point> stream_start;
 std::vector<std::atomic<float>*> fps_values;
-std::vector<int> fps_avg_counters;
 
 //Power consumption data
 bool get_power_usage = false;
@@ -550,6 +549,23 @@ bool incallback_ms(vector<const MX::Types::FeatureMap*> dst, int streamLabel)
     }
 }
 
+// Publish after each complete 50-frame window and on the final frame.
+// Total frames / elapsed time weights a short last window correctly.
+static void record_output(int stream)
+{
+    const int completed = recv_frame_count_vector[stream] + 1;
+    if (completed % 50 == 0 || completed == frame_count) {
+        const std::chrono::duration<double> elapsed =
+            std::chrono::steady_clock::now() - stream_start[stream];
+        if (elapsed.count() > 0) {
+            const float fps = static_cast<float>(completed / elapsed.count());
+            fps_values[stream]->store(fps, std::memory_order_relaxed);
+            TSAN_RELEASE(fps_values[stream]);
+        }
+    }
+    recv_frame_count_vector[stream] = completed;
+}
+
 bool outcallback_ms(vector<const MX::Types::FeatureMap*> src, int streamLabel)
 {
     if(recv_frame_count_vector[streamLabel] < frame_count) {
@@ -560,24 +576,7 @@ bool outcallback_ms(vector<const MX::Types::FeatureMap*> src, int streamLabel)
             //printf("-RECV'd data from stream %d, frame %d\n", streamLabel, recv_frame_count_vector[streamLabel]);
         }
 
-
-        // calculate fps every 50 frames
-        if( recv_frame_count_vector[streamLabel] != 0 && recv_frame_count_vector[streamLabel] % 50 == 0) {
-            std::chrono::milliseconds duration =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()) -
-                temp_start_ms_vector[streamLabel];
-
-            float fps = (float) 50 * 1000 / (float)(duration.count());
-            fps_avg_counters[streamLabel]++;
-            float cur = fps_values[streamLabel]->load(std::memory_order_relaxed);
-            TSAN_ACQUIRE(fps_values[streamLabel]);
-            fps_values[streamLabel]->store(((cur * (fps_avg_counters[streamLabel] - 1)) + fps) / fps_avg_counters[streamLabel],
-                                           std::memory_order_relaxed);
-            TSAN_RELEASE(fps_values[streamLabel]);
-            temp_start_ms_vector[streamLabel] = std::chrono::duration_cast<std::chrono::milliseconds>
-                                                (std::chrono::system_clock::now().time_since_epoch());
-        }
-        recv_frame_count_vector[streamLabel]++;
+        record_output(streamLabel);
         return true;
     }
     else {
@@ -738,12 +737,10 @@ void model_bench(int num_models)
     int model_unique_stream_start = 0;
     start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
     fps_values.reserve(num_models * num_streams);
-    fps_avg_counters.reserve(num_models * num_streams);
     ifmap_vector.reserve(num_models * num_streams);
     ofmap_vector.reserve(num_models * num_streams);
     sent_frame_count_vector.reserve(num_models * num_streams);
     recv_frame_count_vector.reserve(num_models * num_streams);
-    temp_start_ms_vector.reserve(num_models * num_streams);
     model_info_vector.reserve(num_models * num_streams);
     last_send_time_vector.reserve(num_models * num_streams);
 
@@ -752,8 +749,6 @@ void model_bench(int num_models)
         if(verbose) { print_model_info(minfo); }
 
         for(int stream_id = 0; stream_id < num_streams ; stream_id++) {
-
-            temp_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
 
             model_info_vector.push_back(minfo);
 
@@ -782,9 +777,7 @@ void model_bench(int num_models)
                 // set every stream’s last_send_time so the first frame goes out immediately
                 last_send_time_vector.push_back(std::chrono::steady_clock::now() - interval);
             }
-            temp_start_ms_vector.push_back(temp_start_ms);
             fps_values.push_back(new std::atomic<float>(0.0));
-            fps_avg_counters.push_back(0);
             // running_fps_values.push_back(0.0);
             accl->connect_stream(&incallback_ms, &outcallback_ms, model_unique_stream_start + stream_id, model_index );
             if(verbose) {
@@ -796,6 +789,7 @@ void model_bench(int num_models)
     }
     int connected_streams = accl->get_num_streams();
     std::cout << std::endl << "Benchmarking" << std::endl;
+    stream_start.assign(num_models * num_streams, std::chrono::steady_clock::now());
     accl->start();
     if(!bench_tool) {
         // wait a little before starting to check for temp/power/fps info
@@ -880,31 +874,12 @@ void receive_data(int model_index, int stream_id_recv)
         float* ofmap = new float[minfo.out_featuremap_sizes[i]];
         out_data.push_back(ofmap);
     }
-    float fps = 0.0;
     while(recv_frame_count_vector[stream_id_recv]  < frame_count && runflag.load()) {
         if(sent_frame_count_vector[stream_id_recv] <= recv_frame_count_vector[stream_id_recv]) {
             continue;
         }
         accl_mt->receive_output(out_data, model_index, stream_id_recv, false);
-
-        // average FPS over last 50 frames
-        if( recv_frame_count_vector[stream_id_recv] != 0 && recv_frame_count_vector[stream_id_recv] % 50 == 0) {
-            std::chrono::milliseconds duration =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()) -
-                temp_start_ms_vector[stream_id_recv];
-
-            fps = (float) 50 * 1000 / (float)(duration.count());
-            fps_avg_counters[stream_id_recv]++;
-            float cur = fps_values[stream_id_recv]->load(std::memory_order_relaxed);
-            TSAN_ACQUIRE(fps_values[stream_id_recv]);
-            fps_values[stream_id_recv]->store(((cur * (fps_avg_counters[stream_id_recv] - 1)) + fps) / fps_avg_counters[stream_id_recv],
-                                              std::memory_order_relaxed);
-            TSAN_RELEASE(fps_values[stream_id_recv]);
-            temp_start_ms_vector[stream_id_recv] = std::chrono::duration_cast<std::chrono::milliseconds>
-                                                   (std::chrono::system_clock::now().time_since_epoch());
-
-        }
-        recv_frame_count_vector[stream_id_recv]++;
+        record_output(stream_id_recv);
     }
     for(auto &fmap : out_data) {
         delete [] fmap;
@@ -1050,14 +1025,13 @@ void manual_model_bench(int num_models)
     int model_unique_stream_start = 0;
     start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
     fps_values.reserve(num_models * num_streams);
-    fps_avg_counters.reserve(num_models * num_streams);
     ifmap_vector.reserve(num_models * num_streams);
     ofmap_vector.reserve(num_models * num_streams);
     sent_frame_count_vector.reserve(num_models * num_streams);
     recv_frame_count_vector.reserve(num_models * num_streams);
-    temp_start_ms_vector.reserve(num_models * num_streams);
     model_info_vector.reserve(num_models * num_streams);
     last_send_time_vector.reserve(num_models * num_streams);
+    stream_start.resize(num_models * num_streams);
     stream_recv_threads = new std::thread *[num_models * num_streams];
     stream_send_threads = new std::thread *[num_models * num_streams];
     for(int model_index = 0; model_index < num_models ; model_index++) {
@@ -1068,8 +1042,6 @@ void manual_model_bench(int num_models)
 
         for(int stream_id = 0; stream_id < num_streams ; stream_id++) {
 
-            temp_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
-
             model_info_vector.push_back(minfo);
 
             std::vector<float*> in_data;
@@ -1078,17 +1050,14 @@ void manual_model_bench(int num_models)
 
             sent_frame_count_vector.push_back(0);
             recv_frame_count_vector.push_back(0);
-            temp_start_ms_vector.push_back(temp_start_ms);
             fps_values.push_back(new std::atomic<float>(0.0));
-            fps_avg_counters.push_back(0);
             if (max_fps > 0) {
                 auto interval = std::chrono::microseconds(1'000'000 / max_fps);
                 // set every stream’s last_send_time so the first frame goes out immediately
                 last_send_time_vector.push_back(std::chrono::steady_clock::now() - interval);
             }
 
-
-
+            stream_start[model_unique_stream_start + stream_id] = std::chrono::steady_clock::now();
             stream_send_threads[model_unique_stream_start + stream_id] = new std::thread(send_data, model_unique_stream_start + stream_id);
             stream_recv_threads[model_unique_stream_start + stream_id] = new std::thread(receive_data, model_index,
                     model_unique_stream_start + stream_id );
