@@ -1025,6 +1025,7 @@ bool DFPExecutor::has_any_threadpair_hit_frame_limit() const
 ModelThreadPair::ModelThreadPair(const DFPExecutor* my_dfpexec_) : my_dfpexec(my_dfpexec_)
 {
     d = nullptr;
+    model_id = -1; // idle workers can log this before their first assignment
     driver_ctx_id = 0xFF; // invalid
 
     m_dumpster_lock = nullptr;
@@ -1048,8 +1049,15 @@ ModelThreadPair::ModelThreadPair(const DFPExecutor* my_dfpexec_) : my_dfpexec(my
 ModelThreadPair::~ModelThreadPair()
 {
 
-    a_stop_out = SF_TERMINATE;
-    a_stop_in = SF_TERMINATE;
+    // Idle workers wait on s_loop_ready, not the LockedVar flag CVs.
+    // Publish the stop predicates under their wait mutex, then wake both
+    // before joining to avoid stranding either worker in its idle wait.
+    {
+        std::lock_guard<std::mutex> lock(m_ready);
+        a_stop_out = SF_TERMINATE;
+        a_stop_in = SF_TERMINATE;
+    }
+    s_loop_ready.notify_all();
 
     // wait for them to finish
     if(ithread->joinable()) {
