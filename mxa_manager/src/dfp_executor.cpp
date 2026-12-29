@@ -1062,6 +1062,13 @@ ModelThreadPair::~ModelThreadPair()
     delete ithread;
     delete othread;
 
+    // Both workers have joined. A failed drain can leave entries that will
+    // never be read. Retire only their pending references before destroying
+    // this queue. No output buffer was checked out for these entries.
+    ContextClient* abandoned = nullptr;
+    while(inflights->drain_pop(abandoned)) {
+        abandoned->discard_failed_output(driver_ctx_id, nullptr);
+    }
     delete inflights;
 }
 
