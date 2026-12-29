@@ -137,7 +137,7 @@ unsigned int auc_sample_interval = 50;
 unsigned int auc_num_samples = 6;
 
 int dfp_num_chips = 0;
-int recv_all_count = 0;
+std::atomic<int> finished_receivers{0};
 //Manual threads
 std::thread** stream_send_threads;
 std::thread** stream_recv_threads;
@@ -910,6 +910,11 @@ void receive_data(int model_index, int stream_id_recv)
         delete [] fmap;
         fmap = NULL;
     }
+    // Each receiver publishes at most one completion. Polling must never
+    // add the same finished stream to the total a second time.
+    if (recv_frame_count_vector[stream_id_recv] >= frame_count) {
+        finished_receivers.fetch_add(1, std::memory_order_release);
+    }
 }
 
 
@@ -1046,6 +1051,7 @@ void run_latency_measurement()
 
 void manual_model_bench(int num_models)
 {
+    finished_receivers.store(0, std::memory_order_relaxed);
 
     int model_unique_stream_start = 0;
     start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
@@ -1114,15 +1120,7 @@ void manual_model_bench(int num_models)
         std::cout << std::flush;
 
         std::this_thread::sleep_for(std::chrono::seconds(2));
-        for(int i = 0; i < (num_models * num_streams); i++) {
-            if(recv_frame_count_vector[i] >= frame_count) {
-                recv_all_count++;
-            }
-            else {
-                break;
-            }
-        }
-        if(recv_all_count == (num_models * num_streams)) {
+        if (finished_receivers.load(std::memory_order_acquire) == num_models * num_streams) {
             runflag.store(false);
         }
     }
