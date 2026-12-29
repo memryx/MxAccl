@@ -13,6 +13,7 @@
 #include <variant>
 #include <string>
 #include <functional>
+#include <filesystem>
 
 #include "mxasio.hpp"
 #include "spdlog/spdlog.h"
@@ -67,11 +68,13 @@ class Socket
     ~Socket()
     {
         if (tcp_socket_) {
-            tcp_socket_->close();
+            mxasio::error_code ignored;
+            tcp_socket_->close(ignored);
             delete tcp_socket_;
         }
         if (uds_socket_) {
-            uds_socket_->close();
+            mxasio::error_code ignored;
+            uds_socket_->close(ignored);
             delete uds_socket_;
         }
     }
@@ -155,7 +158,7 @@ class Connector
         Protocol proto = detect_protocol(address);
         if (proto == Protocol::TCP) {
             spdlog::debug("[Connector<TCP>] Connecting to {}:{}", address, port);
-            auto tcp_socket_ = new mxasio::ip::tcp::socket(io_context_);
+            auto tcp_socket_ = std::make_unique<mxasio::ip::tcp::socket>(io_context_);
             spdlog::debug("[Connector<TCP>] TCP socket created");
             mxasio::ip::tcp::resolver resolver(io_context_);
             mxasio::ip::tcp::resolver::results_type endpoints = resolver.resolve(address, std::to_string(port));
@@ -179,13 +182,17 @@ class Connector
             tcp_socket_->set_option(mxasio::ip::tcp::no_delay(true));
             tcp_socket_->set_option(mxasio::socket_base::keep_alive(true));
             spdlog::debug("[Connector<TCP>] TCP socket options set");
-            return new Socket(tcp_socket_, nullptr, true);
+            auto result = std::make_unique<Socket>(tcp_socket_.get(), nullptr, true);
+            tcp_socket_.release();
+            return result.release();
         }
         else {
             std::string full_address = address + std::to_string(port) + ".sock";
-            auto uds_socket_ = new mxasio::local::stream_protocol::socket(io_context_);
+            auto uds_socket_ = std::make_unique<mxasio::local::stream_protocol::socket>(io_context_);
             uds_socket_->connect(mxasio::local::stream_protocol::endpoint(full_address));
-            return new Socket(nullptr, uds_socket_, false);
+            auto result = std::make_unique<Socket>(nullptr, uds_socket_.get(), false);
+            uds_socket_.release();
+            return result.release();
         }
     }
 
@@ -271,16 +278,20 @@ class Listener
     Socket* accept()
     {
         if (tcp_acceptor_ != nullptr) {
-            mxasio::ip::tcp::socket* socket = new mxasio::ip::tcp::socket(io_context_);
+            auto socket = std::make_unique<mxasio::ip::tcp::socket>(io_context_);
             tcp_acceptor_->accept(*socket);
             socket->set_option(mxasio::ip::tcp::no_delay(true));
             socket->set_option(mxasio::socket_base::keep_alive(true));
-            return new Socket(socket, nullptr, true);
+            auto result = std::make_unique<Socket>(socket.get(), nullptr, true);
+            socket.release();
+            return result.release();
         }
         else {
-            mxasio::local::stream_protocol::socket* socket = new mxasio::local::stream_protocol::socket(io_context_);
+            auto socket = std::make_unique<mxasio::local::stream_protocol::socket>(io_context_);
             uds_acceptor_->accept(*socket);
-            return new Socket(nullptr, socket, false);
+            auto result = std::make_unique<Socket>(nullptr, socket.get(), false);
+            socket.release();
+            return result.release();
         }
     }
 
