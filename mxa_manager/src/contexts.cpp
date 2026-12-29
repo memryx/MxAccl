@@ -77,6 +77,20 @@ void ContextClient::decrement_pending_frames()
     }
 }
 
+void ContextClient::discard_failed_output(uint8_t driver_ctx_id, IomapItem* item)
+{
+    // Return the checked-out buffer before releasing the final pending-frame
+    // reference: the control thread may delete this client as soon as it is zero.
+    if (item != nullptr) {
+        item->dest_client = nullptr;
+        auto freelist = ofmap_freelists->find(driver_ctx_id);
+        if (freelist == ofmap_freelists->end() || !freelist->second->push_timeout(item, 500)) {
+            spdlog::error("[ContextClient] could not return failed output buffer for client {}", id);
+        }
+    }
+    decrement_pending_frames();
+}
+
 ContextClient::~ContextClient()
 {
     // okay we're ready to delete everything
