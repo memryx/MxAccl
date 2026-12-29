@@ -128,8 +128,15 @@ void LockTable::lock(int32_t dev_id, uint32_t client_id)
         return;
     }
     std::unique_lock<std::shared_mutex> lock(dev_mutexes[dev_id]);
-    // Wait until the lock for dev_id is not held.
-    dev_cvs[dev_id].wait(lock, [this, dev_id] { return !lock_states[dev_id]; });
+    // Match trylock(): an existing lease for this client is idempotent.
+    // Waiting on our own lease would strand the control session, which
+    // cannot receive an unlock or run disconnect cleanup while blocked.
+    dev_cvs[dev_id].wait(lock, [this, dev_id, client_id] {
+        return !lock_states[dev_id] || owner_ids[dev_id] == client_id;
+    });
+    if (lock_states[dev_id]) {
+        return;
+    }
     // Acquire the lock.
     lock_states[dev_id] = true;
     owner_ids[dev_id] = client_id;
