@@ -866,8 +866,13 @@ void send_data(int stream_label)
             }
             last_send_time_vector[stream_label] = now;
         }
-        accl_mt->send_input(ifmap_vector[stream_label], model_info_vector[stream_label].model_index, stream_label, false);
-        sent_frame_count_vector[stream_label]++;
+        if (accl_mt->send_input(ifmap_vector[stream_label], model_info_vector[stream_label].model_index, stream_label, 0)) {
+            sent_frame_count_vector[stream_label]++;
+        } else {
+            // A rejected queue insertion did not submit a frame. Retry only
+            // that admission, and let the normal stop flag be checked again.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
